@@ -1,107 +1,144 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { Mic, MicOff, Volume2, VolumeX, Check, Trash2, Plus, ShieldAlert, Send } from 'lucide-react'
-import { Mic as MicIn, micSupported } from '../asr/mic.js'
-import { loadRecognizer, saveRecognizer } from '../asr/recognizer.js'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Mic, MicOff, Volume2, VolumeX, ShieldAlert } from 'lucide-react'
+import { Capacitor } from '@capacitor/core'
+import { SpeechRecognition as NativeSR } from '@capacitor-community/speech-recognition'
 import { useChat } from '../nlp/useChat.js'
 import { useLang } from '../i18n/LangContext.jsx'
-import MedicalDisclaimer from '../components/MedicalDisclaimer.jsx'
-import LiveVoice from '../components/LiveVoice.jsx'
 
-// المساعد الصوتي: تعرّف على الكلام مبني من الصفر (MFCC + DTW) يتدرب على صوتك ولهجتك، ثم يمرر ما فهمه لشات LLM.
-// كل عبارة: ما تقوله (بأي لغة/لهجة) ← النص الذي يُرسل لمحرك NLP.
-const PHRASES = [
-  ['burns', 'حرق', 'burn', 'اتحرقت بمية سخنة', 'I got a burn from hot water'],
-  ['choking', 'اختناق', 'choking', 'حد بيتخنق ومش عارف يتنفس', 'someone is choking and cannot breathe'],
-  ['bleeding', 'نزيف', 'bleeding', 'جرح غويط والدم مش بيقف', 'deep cut and the bleeding will not stop'],
-  ['cpr', 'مش بيتنفس', 'not breathing', 'حد وقع ومش بيتنفس', 'someone collapsed and is not breathing'],
-  ['fainting', 'إغماء', 'fainting', 'حد أغمي عليه ودايخ', 'someone fainted and is dizzy'],
-  ['seizure', 'تشنج', 'seizure', 'حد بيتشنج وعينه قلبت', 'someone is having a seizure'],
-  ['nosebleed', 'رعاف', 'nosebleed', 'مناخيري بتنزف دم', 'my nose is bleeding'],
-  ['poison', 'تسمم', 'poisoning', 'الولد بلع مبيد', 'the child swallowed poison'],
-  ['bite', 'لدغة عقرب', 'scorpion sting', 'عقرب لدغني', 'a scorpion stung me'],
-  ['fracture', 'كسر', 'broken bone', 'وقع على ايده وفيه كسر', 'he fell and his arm looks broken'],
-  ['heart', 'ألم في الصدر', 'chest pain', 'وجع جامد في صدري وعرقان', 'severe chest pain and sweating'],
-  ['drowning', 'غرق', 'drowning', 'واحد بيغرق في البحر', 'someone is drowning in the sea'],
-]
-const TARGET = 3
-const speak = (text, lang) => { try { if (!('speechSynthesis' in window)) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').replace(/[*#_`>~]+/g, ' ').replace(/\s+/g, ' ')); u.lang = lang === 'en' ? 'en-US' : 'ar-EG'; u.rate = 1.02; speechSynthesis.speak(u) } catch { /* لا يوجد صوت */ } }
+// محادثة صوتية حية: الميكروفون يفضل مفتوح طول الوقت. تقدري تقاطعيه وهو بيتكلم، وتكلميه وهو بيفكر.
+// على المتصفح: Web Speech API. جوه تطبيق الأندرويد: إضافة التعرف الأصلية (لأن الـ WebView مفيهوش تعرف كلام).
+const NATIVE = Capacitor.isNativePlatform()
+const SR = typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null
+const clean = t => String(t).replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').replace(/[*#_`>~]+/g, ' ').replace(/\s+/g, ' ').trim()
+const words = t => t.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean)
+// هل اللي سمعه الميكروفون هو صدى صوت الرد نفسه؟
+const isEcho = (heard, spoken) => { const h = words(heard), s = new Set(words(spoken)); return h.length > 0 && h.filter(w => s.has(w)).length / h.length >= 0.6 }
 
-export default function Voice() {
-  const { L, lang } = useLang()
-  const [rec, setRec] = useState(loadRecognizer), [, force] = useState(0)
-  const [mode, setMode] = useState('talk'), [listening, setListening] = useState(false), [level, setLevel] = useState([]), [target, setTarget] = useState(null)
-  const [heard, setHeard] = useState(null), [tts, setTts] = useState(true), [custom, setCustom] = useState(''), [err, setErr] = useState(''), [note, setNote] = useState('')
-  const micRef = useRef(null), recRef = useRef(rec), modeRef = useRef(mode), targetRef = useRef(target), ttsRef = useRef(tts)
-  recRef.current = rec; modeRef.current = mode; targetRef.current = target; ttsRef.current = tts
-  const chat = useChat(r => { if (ttsRef.current) speak(r.text, r.lang) })
-  const chatRef = useRef(chat); chatRef.current = chat
-  const phrases = useMemo(() => PHRASES.map(([id, ar, en, qa, qe]) => ({ id, say: L(ar, en), text: L(qa, qe) })), [lang])
-  const customs = useMemo(() => rec.labels.filter(l => l.startsWith('custom:')).map(l => ({ id: l, say: l.slice(7), text: rec.t.find(x => x.label === l).text })), [rec, rec.t.length])
-  const all = [...phrases, ...customs]
-  const save = () => { saveRecognizer(recRef.current); force(n => n + 1) }
+export default function LiveVoice() {
+  const { L } = useLang()
+  const [on, setOn] = useState(false), [state, setState] = useState('idle'), [interim, setInterim] = useState(''), [err, setErr] = useState(''), [speakOn, setSpeakOn] = useState(true)
+  const [lg, setLg] = useState('ar-EG'), [noAr, setNoAr] = useState(false)
+  const onRef = useRef(false), recRef = useRef(null), speakRef = useRef(true), lgRef = useRef('ar-EG')
+  const sendRef = useRef(null), busyRef = useRef(false), pendingRef = useRef(null), speakingRef = useRef(''), startRef = useRef(null)
+  speakRef.current = speakOn; lgRef.current = lg
 
-  const onUtterance = sig => {
-    const r = recRef.current, tg = targetRef.current
-    if (modeRef.current === 'train' && tg) {
-      const ok = r.enroll(tg.id, tg.text, sig)
-      setNote(ok ? L(`تم تسجيل «${tg.say}»`, `Recorded “${tg.say}”`) : L('لم أسمع كلاماً واضحاً، أعد المحاولة', 'I did not hear clear speech, try again')); save(); stop(); return
+  const cancelSpeech = () => { speakingRef.current = ''; try { speechSynthesis.cancel() } catch { /* */ } }
+
+  const dispatch = useCallback(q => {
+    if (busyRef.current) { pendingRef.current = q; return }
+    setState('thinking'); busyRef.current = true
+    Promise.resolve(sendRef.current(q)).then(rp => { if (!rp) { busyRef.current = false; setState('listening') } })
+  }, [])
+
+  const onFinal = useCallback(q => {
+    q = q.trim(); if (!q) return
+    if (speakingRef.current) { if (isEcho(q, speakingRef.current)) return; cancelSpeech() } // مقاطعة: وقف الكلام واسمعها
+    setInterim(''); dispatch(q)
+  }, [dispatch])
+
+  const fail = useCallback(code => {
+    onRef.current = false; setOn(false); setState('idle')
+    setErr(code === 'not-allowed' ? L('اسمحي بالميكروفون من إعدادات التطبيق.', 'Allow the microphone in app settings.')
+      : code === 'network' ? L('التعرف على الكلام محتاج إنترنت.', 'Speech recognition needs internet.') : L('مشكلة في الميكروفون: ', 'Microphone problem: ') + code)
+  }, [])
+
+  // مسار الأندرويد (تطبيق)
+  const listenNative = useCallback(async () => {
+    if (!onRef.current) return
+    try {
+      const perm = await NativeSR.requestPermissions()
+      if (perm.speechRecognition !== 'granted') return fail('not-allowed')
+      let last = ''
+      await NativeSR.removeAllListeners()
+      await NativeSR.addListener('partialResults', d => {
+        const t = d?.matches?.[0]; if (!t) return
+        last = t; setInterim(t)
+        if (speakingRef.current && !isEcho(t, speakingRef.current) && words(t).length >= 2) cancelSpeech()
+      })
+      await NativeSR.addListener('listeningState', d => {
+        if (d?.status !== 'stopped') return
+        const t = last; last = ''
+        if (t) onFinal(t)
+        if (onRef.current) setTimeout(listenNative, 250)
+      })
+      await NativeSR.start({ language: lgRef.current, maxResults: 1, partialResults: true, popup: false })
+      setState(s => (s === 'idle' ? 'listening' : s))
+    } catch (e) {
+      const m = String(e?.message || e)
+      if (/no match|no speech|busy/i.test(m) && onRef.current) return setTimeout(listenNative, 400)
+      fail(m)
     }
-    const res = r.recognize(sig)
-    if (!res) { setHeard({ none: true }); return }
-    setHeard(res)
-    if (res.accepted) chatRef.current.send(res.text)
+  }, [])
+
+  const listen = useCallback(() => {
+    if (!onRef.current) return
+    if (NATIVE) return listenNative()
+    if (!SR) return
+    try { recRef.current?.abort() } catch { /* */ }
+    const r = new SR(); recRef.current = r
+    r.lang = lgRef.current; r.interimResults = true; r.continuous = true; r.maxAlternatives = 1
+    let fatal = false
+    r.onstart = () => setState(s => (s === 'idle' ? 'listening' : s))
+    r.onresult = e => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript
+        if (e.results[i].isFinal) onFinal(t)
+        else { if (speakingRef.current && !isEcho(t, speakingRef.current) && words(t).length >= 2) cancelSpeech(); setInterim(t) }
+      }
+    }
+    r.onerror = e => {
+      if (e.error === 'no-speech' || e.error === 'aborted') return
+      fatal = true
+      fail(e.error === 'not-allowed' || e.error === 'service-not-allowed' ? 'not-allowed' : e.error)
+    }
+    r.onend = () => { if (!fatal && onRef.current) setTimeout(listen, 150) } // كروم بيقفل الجلسة كل شوية، نفتحها تاني
+    try { r.start() } catch { setTimeout(listen, 400) }
+  }, [])
+  startRef.current = listen
+
+  const say = useCallback(reply => {
+    busyRef.current = false
+    if (pendingRef.current) { const q = pendingRef.current; pendingRef.current = null; dispatch(q); return } // اتكلمتي وهو بيفكر: رد على الأحدث
+    const done = () => { speakingRef.current = ''; setState('listening') }
+    if (!speakRef.current || !('speechSynthesis' in window)) return done()
+    try {
+      const en = reply.lang === 'en', text = clean(reply.text), u = new SpeechSynthesisUtterance(text)
+      u.lang = en ? 'en-US' : 'ar-EG'; u.rate = 1.0
+      const vs = speechSynthesis.getVoices(), v = vs.find(x => x.lang.toLowerCase().replace('_', '-').startsWith(en ? 'en' : 'ar'))
+      if (v) u.voice = v; else if (!en) setNoAr(true)
+      speechSynthesis.cancel(); speakingRef.current = text; setState('speaking')
+      u.onend = done; u.onerror = done; speechSynthesis.speak(u)
+    } catch { done() }
+  }, [dispatch])
+
+  const chat = useChat(say)
+  sendRef.current = chat.send; busyRef.current = busyRef.current && chat.busy ? true : busyRef.current
+
+  const stopAll = () => {
+    try { recRef.current?.abort() } catch { /* */ }
+    if (NATIVE) { try { NativeSR.stop() } catch { /* */ } try { NativeSR.removeAllListeners() } catch { /* */ } }
   }
-  const start = async (tg = null) => {
-    setErr(''); setNote(''); setHeard(null); setTarget(tg)
-    if (!micSupported()) { setErr(L('الميكروفون غير متاح في هذا المتصفح.', 'The microphone is not available in this browser.')); return }
-    const m = new MicIn({ onLevel: v => setLevel(l => [...l.slice(-39), v]), onUtterance, onError: e => { setErr(L('تعذر الوصول للميكروفون. اسمح بالإذن من إعدادات الجهاز.', 'Could not access the microphone. Allow the permission in device settings.')); setListening(false) } })
-    micRef.current = m; await m.start(); if (m.running) setListening(true)
+  const toggle = () => {
+    if (on) { onRef.current = false; setOn(false); setState('idle'); setInterim(''); pendingRef.current = null; busyRef.current = false; cancelSpeech(); stopAll(); return }
+    setErr(''); setNoAr(false); onRef.current = true; setOn(true); setState('listening'); listen()
   }
-  const stop = () => { micRef.current?.stop(); micRef.current = null; setListening(false); setLevel([]) }
-  useEffect(() => () => micRef.current?.stop(), [])
-  const enrolled = all.filter(p => rec.count(p.id) >= 1).length, st = useMemo(() => rec.selfTest(), [rec, rec.t.length])
+  const switchLang = () => { const n = lg === 'ar-EG' ? 'en-US' : 'ar-EG'; setLg(n); lgRef.current = n; if (onRef.current) { if (NATIVE) { try { NativeSR.stop() } catch { /* */ } } else listen() } }
+  useEffect(() => () => { onRef.current = false; stopAll(); try { speechSynthesis.cancel() } catch { /* */ } }, [])
+
   const last = chat.msgs[chat.msgs.length - 1]
+  const label = { idle: L('اضغطي وابدئي الكلام', 'Tap and start talking'), listening: L('بسمعك… اتكلمي', 'Listening… speak'), thinking: L('بفكر…', 'Thinking…'), speaking: L('برد… وتقدري تقاطعيني', 'Replying… you can interrupt me') }[state]
+  if (!SR && !NATIVE) return <section className="card space-y-2 text-center"><ShieldAlert className="mx-auto" aria-hidden="true" /><p>{L('المتصفح ده مش بيدعم التعرف على الكلام. جرّبي Chrome أو Edge، أو اكتبي في الشات.', 'This browser does not support speech recognition. Try Chrome or Edge, or type in the chat.')}</p></section>
 
-  return (<div className="max-w-3xl mx-auto p-4 space-y-4 voice-page">
-    <header className="text-center space-y-1"><div className="sticker mx-auto !w-16 !h-16 !text-4xl t-lilac">🎙️</div><h1 className="text-3xl font-bold">{L('المساعد الصوتي', 'Voice assistant')}</h1>
-      <p className="text-mauve">{L('تعرّف على الكلام مبني من الصفر (استخراج MFCC + DTW) ويتدرب على صوتك، فيتعرف على العبارات التي سجّلتها بأي لهجة. هو لا يحوّل الكلام لنص، ومضبوط على صوتك. يعمل بدون إنترنت.', 'Speech recognition built from scratch (MFCC features + DTW) that learns your voice, so it recognizes the phrases you record, in any dialect. It is not speech-to-text, and it is tuned to your own voice. Works offline.')}</p></header>
-    <div className="seg mx-auto flex justify-center" role="tablist">{[['talk', L('تكلّم', 'Talk')], ['train', L('درّب صوتك', 'Train your voice')], ['live', L('محادثة حرة', 'Free talk')]].map(([k, l]) => <button key={k} role="tab" aria-selected={mode === k} onClick={() => { stop(); setMode(k) }}>{l}</button>)}</div>
-    <p className="card-flat text-sm flex gap-2"><ShieldAlert size={18} className="shrink-0 mt-0.5" aria-hidden="true" /><span>{L('صراحةً: هذا متعرّف على عبارات محدودة (مثل «حرق» أو «اختناق») بعد أن تسجّلها بصوتك. ليس تحويل كلام مفتوح إلى نص كامل، فهذا يحتاج آلاف الساعات من التسجيلات لتدريبه. لأي جملة طويلة اكتب في الشات.', 'To be honest: this recognises a limited set of phrases (like “burn” or “choking”) after you record them in your own voice. It is not open-ended dictation, which would need thousands of hours of recordings to train. For long sentences, type in the chat.')}</span></p>
+  return (<section className="card space-y-4 text-center">
+    <p className="text-xs text-mauve">{L('محادثة حية: الميكروفون مفتوح طول الوقت، تقدري تقاطعيني أو تتكلمي وأنا بفكر. الأفضل سماعة عشان الصدى. التعرف على الكلام بيحتاج إنترنت.', 'Live conversation: the mic stays open, you can interrupt me or talk while I think. Headphones work best. Speech recognition needs internet.')}</p>
+    <button onClick={toggle} aria-pressed={on} className={`mx-auto grid place-items-center w-28 h-28 rounded-full text-white shadow-xl transition ${on ? 'bg-burgundy ring-pulse' : 'bg-gradient-to-br from-[#de5470] to-burgundy'}`} aria-label={on ? L('إنهاء المحادثة', 'End conversation') : L('ابدأ المحادثة', 'Start conversation')}>{on ? <MicOff size={40} /> : <Mic size={40} />}</button>
+    <p className="font-bold" role="status">{label}</p>
+    {interim && <p className="rounded-2xl p-3 t-butter" dir="auto">«{interim}»</p>}
     {err && <p role="alert" className="card-flat !bg-burgundy/10 text-burgundy font-bold">{err}</p>}
-
-    {mode === 'talk' && <section className="card space-y-4 text-center">
-      {enrolled === 0 ? <div className="space-y-3"><p>{L('لم تسجّل أي عبارة بعد. ابدأ بتدريب صوتك (دقيقتان تقريباً).', 'You have not recorded any phrase yet. Start by training your voice (about two minutes).')}</p><button className="btn" onClick={() => setMode('train')}>{L('درّب صوتك', 'Train your voice')}</button></div> : <>
-        <button onClick={() => (listening ? stop() : start())} aria-pressed={listening} className={`mx-auto grid place-items-center w-28 h-28 rounded-full text-white shadow-xl transition ${listening ? 'bg-burgundy ring-pulse' : 'bg-gradient-to-br from-[#de5470] to-burgundy'}`} aria-label={listening ? L('إيقاف الاستماع', 'Stop listening') : L('ابدأ الاستماع', 'Start listening')}>{listening ? <MicOff size={40} /> : <Mic size={40} />}</button>
-        <p className="font-bold">{listening ? L('أنا أسمعك… قل عبارة مما سجّلته', 'Listening… say one of your recorded phrases') : L('اضغط وتكلم', 'Tap and speak')}</p>
-        <div className="meter" aria-hidden="true">{level.map((v, i) => <i key={i} style={{ height: `${Math.max(6, v * 100)}%` }} />)}</div>
-        {heard && !heard.none && <div className={`rounded-2xl p-3 text-start ${heard.accepted ? 't-mint' : 't-butter'}`}>
-          {heard.accepted ? <p className="flex items-center gap-2 font-bold"><Check size={18} aria-hidden="true" />{L('فهمت', 'Heard')}: «{heard.text}»</p> : <p>{L('لم أتأكد. أقرب عبارة', 'Not sure. Closest phrase')}: «{all.find(p => p.id === heard.label)?.say || heard.label}»</p>}
-          <p className="text-xs text-mauve" dir="ltr">distance {heard.distance.toFixed(2)} · margin ×{heard.margin.toFixed(2)}</p></div>}
-        {heard?.none && <p className="text-mauve">{L('لم أسمع كلاماً واضحاً.', 'I did not hear clear speech.')}</p>}
-        <div className="flex items-center justify-center gap-2"><button className="chip" onClick={() => { setTts(!tts); if (tts) speechSynthesis?.cancel?.() }} aria-pressed={tts}>{tts ? <Volume2 size={14} className="me-1" aria-hidden="true" /> : <VolumeX size={14} className="me-1" aria-hidden="true" />}{tts ? L('نطق الرد: مفعّل', 'Spoken replies: on') : L('نطق الرد: متوقف', 'Spoken replies: off')}</button></div></>}
-      {last && <div className="text-start space-y-2 border-t border-blush pt-3">{last.role === 'user' ? <p className="text-mauve animate-pulse">{chat.live || L('النموذج بيكتب...', 'The model is writing…')}</p>
-        : <><p className="text-xs text-mauve">{L('الرد', 'Reply')}</p><p className="whitespace-pre-wrap leading-relaxed" dir={/[ء-ي]/.test(last.text) ? 'rtl' : 'ltr'}>{last.text.replace(/\*\*/g, '')}</p>{last.emergency && <a href="tel:123" className="btn w-full">🚨 {L('اتصل بالإسعاف 123', 'Call ambulance 123')}</a>}</>}</div>}
-      <form onSubmit={e => { e.preventDefault(); const f = e.currentTarget.elements.q; chat.send(f.value); f.value = '' }} className="flex gap-2"><input name="q" className="input flex-1 !rounded-full" placeholder={L('أو اكتب هنا…', 'Or type here…')} aria-label={L('اكتب سؤالك', 'Type your question')} /><button className="btn !px-4" aria-label={L('إرسال', 'Send')}><Send size={18} className="rtl:-scale-x-100" /></button></form>
-    </section>}
-
-    {mode === 'live' && <LiveVoice />}
-
-    {mode === 'train' && <section className="space-y-3">
-      <div className="card space-y-2"><p className="text-sm">{L(`سجّل كل عبارة ${TARGET} مرات بصوتك العادي (بالعامية أو أي لهجة أو لغة). اضغط «سجّل» ثم قلها وسيتوقف التسجيل تلقائياً عند السكوت.`, `Record each phrase ${TARGET} times in your normal voice (colloquial, any dialect or language). Tap “Record”, say it, and recording stops automatically when you go quiet.`)}</p>
-        <div className="bar"><i style={{ width: `${all.length ? enrolled / all.length * 100 : 0}%` }} /></div>
-        <p className="text-xs text-mauve">{L(`${enrolled} من ${all.length} عبارة مسجّلة`, `${enrolled} of ${all.length} phrases recorded`)}{st.total > 0 && <> · {L('اختبار ذاتي لدقة صوتك', 'Self-test accuracy on your voice')}: <b>{Math.round(st.correct / st.total * 100)}%</b> ({st.correct}/{st.total})</>}</p>
-        {listening && <div className="meter" aria-hidden="true">{level.map((v, i) => <i key={i} style={{ height: `${Math.max(6, v * 100)}%` }} />)}</div>}{note && <p className="font-bold text-safe" role="status">{note}</p>}</div>
-      {all.map(p => { const n = rec.count(p.id), on = listening && target?.id === p.id
-        return <div key={p.id} className="card !p-3 flex items-center gap-3"><div className="flex-1 min-w-0"><p className="font-bold truncate">{p.say}</p><p className="text-xs text-mauve truncate">→ {p.text}</p>
-          <div className="flex gap-1 mt-1" aria-label={`${n}/${TARGET}`}>{Array.from({ length: Math.max(TARGET, n) }, (_, i) => <span key={i} className={`w-2.5 h-2.5 rounded-full ${i < n ? 'bg-burgundy' : 'bg-blush'}`} />)}</div></div>
-          <button className={`btn !px-4 !min-h-[40px] ${on ? 'ring-pulse' : ''}`} onClick={() => (on ? stop() : (stop(), start(p)))} aria-label={`${L('سجّل', 'Record')} ${p.say}`}>{on ? L('أسمعك…', 'Listening…') : <><Mic size={16} aria-hidden="true" />{L('سجّل', 'Record')}</>}</button>
-          {n > 0 && <button className="grid place-items-center w-10 h-10 rounded-full bg-blush/70 text-mauve" aria-label={L('حذف', 'Delete')} onClick={() => { rec.forget(p.id); save() }}><Trash2 size={16} /></button>}</div> })}
-      <form className="card !p-3 flex gap-2 items-center" onSubmit={e => { e.preventDefault(); const v = custom.trim(); if (!v) return; setCustom(''); start({ id: `custom:${v}`, say: v, text: v }) }}>
-        <input className="input flex-1" value={custom} onChange={e => setCustom(e.target.value)} placeholder={L('عبارة خاصة بك (النص الذي تريد إرساله للشات)', 'Your own phrase (the text sent to the chat)')} aria-label={L('عبارة خاصة', 'Custom phrase')} /><button className="btn !px-4" aria-label={L('إضافة وتسجيل', 'Add and record')}><Plus size={18} /></button></form>
-      <button className="text-sm text-mauve underline" onClick={() => { if (confirm(L('حذف كل تسجيلاتك؟', 'Delete all your recordings?'))) { rec.forget(); save() } }}>{L('حذف كل التسجيلات', 'Delete all recordings')}</button>
-    </section>}
-    <p className="text-xs text-mauve text-center">{L('التسجيلات تُحفظ على جهازك فقط ولا تُرسل لأي مكان.', 'Recordings stay on your device only and are never sent anywhere.')} <Link to="/nlp" className="underline text-burgundy">{L('كيف يعمل؟', 'How does it work?')}</Link></p>
-    <MedicalDisclaimer />
-  </div>)
+    {noAr && <p className="card-flat text-sm">{L('جهازك مفيهوش صوت عربي للنطق. من إعدادات الأندرويد > اللغة > تحويل النص إلى كلام، نزلي صوت عربي (Google).', 'No Arabic voice found on this device. Install one in Android/Windows speech settings.')}</p>}
+    <div className="flex items-center justify-center gap-2 flex-wrap">
+      <button className="chip" onClick={() => { setSpeakOn(!speakOn); if (speakOn) cancelSpeech() }} aria-pressed={speakOn}>{speakOn ? <Volume2 size={14} className="me-1" aria-hidden="true" /> : <VolumeX size={14} className="me-1" aria-hidden="true" />}{speakOn ? L('نطق الرد: مفعّل', 'Spoken replies: on') : L('نطق الرد: متوقف', 'Spoken replies: off')}</button>
+      <button className="chip" onClick={switchLang}>{lg === 'ar-EG' ? 'العربية (مصر)' : 'English'}</button></div>
+    {last && last.role !== 'user' && <div className="text-start space-y-2 border-t border-blush pt-3"><p className="whitespace-pre-wrap leading-relaxed" dir={/[ء-ي]/.test(last.text) ? 'rtl' : 'ltr'}>{last.text.replace(/\*\*/g, '')}</p>{last.emergency && <a href="tel:123" className="btn w-full">🚨 {L('اتصلي بالإسعاف 123', 'Call ambulance 123')}</a>}</div>}
+  </section>)
 }
