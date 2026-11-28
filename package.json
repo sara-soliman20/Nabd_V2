@@ -1,0 +1,39 @@
+{
+  "name": "nabd",
+  "private": true,
+  "version": "0.8.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test tests/nlp.test.js tests/llm.test.js tests/asr.test.js",
+    "eval:nlp": "node scripts/eval-nlp.js",
+    "eval:unseen": "node scripts/eval-unseen.js",
+    "cap:sync": "npm run build && npx cap sync",
+    "llm:data": "node scripts/llm-build-data.js 800",
+    "llm:train": "python3 llm/train.py",
+    "llm:gradcheck": "python3 llm/train.py --gradcheck",
+    "llm:ref": "python3 llm/reference.py",
+    "asr:test": "node --test tests/asr.test.js",
+    "eval:dialect": "node scripts/eval-dialect.js",
+    "cap:android": "npm run build && npx cap add android && npx cap sync android"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.26.0",
+    "lucide-react": "^0.400.0",
+    "@fontsource/cairo": "^5.3.0",
+    "@capacitor/core": "^8.6.2",
+    "@capacitor/android": "^8.6.2"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "vite": "^5.4.0",
+    "tailwindcss": "^3.4.10",
+    "postcss": "^8.4.41",
+    "autoprefixer": "^10.4.20",
+    "@capacitor/cli": "^8.6.2"
+  }
+}
