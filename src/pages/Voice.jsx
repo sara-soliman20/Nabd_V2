@@ -5,7 +5,7 @@ import { PLAYLIST_ID, PLAYLIST_URL } from '../data/videos.js'
 import { useLang } from '../i18n/LangContext.jsx'
 export default function Videos() {
   const { L } = useLang()
-  return (<div className="max-w-3xl mx-auto p-4 space-y-4">
+  return (<div className="max-w-3xl mx-auto p-4 space-y-4 voice-page">
     <div className="flex items-center gap-3"><span className="sticker !w-11 !h-11 t-lilac"><PlayCircle size={22} className="text-burgundy" /></span><h1 className="text-2xl font-bold">{L('فيديوهات تعليمية', 'Learning videos')}</h1></div>
     <section className="video-info">
       <h2 className="font-bold">{L('«أساسيات الإسعافات الأولية»', '“First-aid basics”')}</h2>
