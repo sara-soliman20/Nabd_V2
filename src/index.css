@@ -258,3 +258,4 @@ header.top{padding-top:env(safe-area-inset-top);background:rgb(255 255 255/.78);
 .voice-page .chip{background:#fff;border:1.5px solid rgb(var(--c-blush));font-weight:700}
 .voice-page .bar{height:.55rem;border-radius:99px;background:rgb(var(--c-blush))}
 .voice-page .bar>i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#e0708a,rgb(var(--c-burgundy)))}
+.voice-page .chip[aria-pressed=true]{background:rgb(var(--c-burgundy));border-color:rgb(var(--c-burgundy));color:#fff}
